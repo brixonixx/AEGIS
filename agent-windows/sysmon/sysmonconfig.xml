@@ -1,0 +1,37 @@
+<Sysmon schemaversion="4.90">
+  <HashAlgorithms>SHA256</HashAlgorithms>
+  <CheckRevocation>False</CheckRevocation>
+  <EventFiltering>
+
+    <!-- Event ID 1 ProcessCreate: "exclude" with no children = log EVERYTHING.
+         Filtering is done at the Wazuh rule layer (rules 100300/100301) so the
+         AI still sees unknown activity. -->
+    <RuleGroup name="" groupRelation="or">
+      <ProcessCreate onmatch="exclude" />
+    </RuleGroup>
+
+    <!-- Event ID 11 FileCreate: only mail/download/temp drop paths -->
+    <RuleGroup name="" groupRelation="or">
+      <FileCreate onmatch="include">
+        <TargetFilename condition="contains">\Downloads\</TargetFilename>
+        <TargetFilename condition="contains">\AppData\Local\Temp\</TargetFilename>
+        <TargetFilename condition="contains">\Content.Outlook\</TargetFilename>
+      </FileCreate>
+    </RuleGroup>
+
+    <!-- Everything else OFF ("include" with no children = log nothing) -->
+    <RuleGroup name="" groupRelation="or"><NetworkConnect onmatch="include" /></RuleGroup>
+    <RuleGroup name="" groupRelation="or"><ImageLoad onmatch="include" /></RuleGroup>
+    <RuleGroup name="" groupRelation="or"><DriverLoad onmatch="include" /></RuleGroup>
+    <RuleGroup name="" groupRelation="or"><RegistryEvent onmatch="include" /></RuleGroup>
+    <RuleGroup name="" groupRelation="or"><CreateRemoteThread onmatch="include" /></RuleGroup>
+    <RuleGroup name="" groupRelation="or"><RawAccessRead onmatch="include" /></RuleGroup>
+    <RuleGroup name="" groupRelation="or"><ProcessAccess onmatch="include" /></RuleGroup>
+    <RuleGroup name="" groupRelation="or"><DnsQuery onmatch="include" /></RuleGroup>
+    <RuleGroup name="" groupRelation="or"><FileCreateStreamHash onmatch="include" /></RuleGroup>
+    <RuleGroup name="" groupRelation="or"><PipeEvent onmatch="include" /></RuleGroup>
+    <RuleGroup name="" groupRelation="or"><WmiEvent onmatch="include" /></RuleGroup>
+    <RuleGroup name="" groupRelation="or"><ProcessTerminate onmatch="include" /></RuleGroup>
+
+  </EventFiltering>
+</Sysmon>

@@ -1,5 +1,24 @@
+# Secrets - never commit real keys
 soar-secrets.json
-*.log
-gemini-verdicts.json
+*secrets*.json
+!soar-secrets.example.json
 .env
 client.keys
+*.pem
+*.key
+
+# Runtime output
+*.log
+gemini-verdicts.json
+last-order.txt
+current.json
+
+# Test payloads (macro-enabled documents, malware samples)
+*.docm
+*.doc
+*.exe
+
+# OS / editor
+.DS_Store
+Thumbs.db
+.vscode/

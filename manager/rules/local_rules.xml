@@ -1,0 +1,153 @@
+<!-- Local rules -->
+
+<!-- Modify it at your will. -->
+<!-- Copyright (C) 2015, Wazuh Inc. -->
+
+
+<!-- Local rules - Agentic SOC for Email Phishing Defence -->
+
+<!-- ============================================================
+     GROUP 1: ClamAV signature detection (primary security tool)
+     ============================================================ -->
+<group name="clamav,phishing,">
+
+  <rule id="100070" level="12">
+    <decoded_as>clamscan-windows</decoded_as>
+    <description>ClamAV: malware signature $(av_signature) detected in $(av_file)</description>
+    <mitre>
+      <id>T1566.001</id>
+    </mitre>
+    <group>virus,malware_detected,pci_dss_10.6.1,gdpr_IV_35.7.d,</group>
+  </rule>
+
+</group>
+
+
+<!-- ============================================================
+     GROUP 2: AI (Gemini) verdict ingestion - the agentic layer
+     Reads /var/ossec/logs/gemini-verdicts.json back in as JSON.
+     ============================================================ -->
+<group name="ai_soar,gemini,">
+
+  <rule id="100050" level="12">
+    <decoded_as>json</decoded_as>
+    <field name="ai_action">ISOLATE_ENDPOINT</field>
+    <description>AI SOC verdict: ISOLATE_ENDPOINT - $(analysis)</description>
+    <group>ai_response,endpoint_isolation,</group>
+  </rule>
+
+  <rule id="100060" level="12">
+    <decoded_as>json</decoded_as>
+    <field name="ai_action">KILL_PROCESS</field>
+    <description>AI SOC verdict: KILL_PROCESS on PID $(process_id) - $(analysis)</description>
+    <group>ai_response,process_termination,</group>
+  </rule>
+
+</group>
+
+
+<!-- ============================================================
+     GROUP 3: Behavioural detection (unknown-threat enhancement)
+     MUST appear before the noise-suppression group below --
+     Wazuh fires the FIRST matching sibling rule.
+     ============================================================ -->
+<group name="sysmon,behavioural,">
+
+  <!-- Office application spawning a script interpreter.
+       This is the Follina (CVE-2022-30190) technique, and it fires
+       regardless of patch state because it detects behaviour, not a signature. -->
+  <rule id="100100" level="14">
+    <if_sid>61603</if_sid>
+    <field name="win.eventdata.parentImage" type="pcre2">(?i)\\(WINWORD|EXCEL|POWERPNT|OUTLOOK|MSACCESS)\.EXE$</field>
+    <field name="win.eventdata.image" type="pcre2">(?i)\\(msdt|mshta|powershell|pwsh|cmd|wscript|cscript|rundll32|regsvr32)\.exe$</field>
+    <description>BEHAVIOURAL: Office process $(win.eventdata.parentImage) spawned interpreter $(win.eventdata.image) - possible Follina/macro exploitation</description>
+    <mitre>
+      <id>T1203</id>
+      <id>T1218</id>
+      <id>T1566.001</id>
+    </mitre>
+    <group>exploit_attempt,unknown_threat,</group>
+  </rule>
+
+  <!-- ---- Noise suppression (gotcha #10: protects Gemini quota) ---- -->
+
+  <rule id="100300" level="2">
+    <if_sid>61603</if_sid>
+    <field name="win.eventdata.image" type="pcre2">(?i)\\(svchost|msedge|msedgewebview2|OneDrive|OneDriveStandaloneUpdater|SearchIndexer|SearchProtocolHost|SearchFilterHost|RuntimeBroker|backgroundTaskHost|MoUsoCoreWorker|UsoClient|TrustedInstaller|TiWorker|conhost|dllhost|WmiPrvSE|taskhostw|sihost|ctfmon|SecurityHealthService|SecurityHealthHost|MsMpEng|NisSrv|audiodg|smartscreen|CompPkgSrv|ShellExperienceHost|StartMenuExperienceHost|explorer|SystemSettings|ApplicationFrameHost|wazuh-agent|ossec-agent)\.exe$</field>
+    <description>Benign Windows background process - suppressed from AI triage</description>
+    <group>noise_suppression,</group>
+  </rule>
+
+  <rule id="100301" level="2">
+    <if_sid>61603</if_sid>
+    <field name="win.eventdata.parentImage" type="pcre2">(?i)\\(services|MsMpEng|TiWorker|TrustedInstaller|OneDriveStandaloneUpdater|wazuh-agent|ossec-agent|MoUsoCoreWorker)\.exe$</field>
+    <description>Child of trusted Windows service host - suppressed from AI triage</description>
+    <group>noise_suppression,</group>
+  </rule>
+
+<!-- PowerShell writes __PSScriptPolicyTest_*.ps1 on every launch to probe
+       execution policy. Wazuh's default rule 92213 scores this level 15,
+       which would trigger AI triage (and containment) on routine activity. -->
+  <rule id="100302" level="2">
+    <if_sid>92213</if_sid>
+    <field name="win.eventdata.targetFilename" type="pcre2">(?i)\\__PSScriptPolicyTest_[^\\]+\.ps1$</field>
+    <description>Benign PowerShell execution-policy test file - suppressed from AI triage</description>
+    <group>noise_suppression,</group>
+  </rule>
+
+<!-- sdbinst.exe -m -bg spawned by svchost is Windows' scheduled AppCompat
+       maintenance. Scoped narrowly: real shimming attacks (rule 92059, launched
+       from an encoded PowerShell parent) still fire at level 14. -->
+  <rule id="100303" level="2">
+    <if_sid>92058</if_sid>
+    <field name="win.eventdata.parentImage" type="pcre2">(?i)\\svchost\.exe$</field>
+    <field name="win.eventdata.commandLine" type="pcre2">(?i)sdbinst\.exe\s+-m\s+-bg</field>
+    <description>Windows scheduled application-compatibility maintenance - suppressed from AI triage</description>
+    <group>noise_suppression,</group>
+  </rule>
+
+</group>
+
+
+<!-- ============================================================
+     GROUP 4: Email sender spoofing detection
+     ============================================================ -->
+<group name="hmailserver,phishing,">
+
+  <!-- Mail claiming an internal domain but arriving from the attacker VM.
+       CHANGE mail_domain to whatever your hMailServer internal domain is. -->
+  <rule id="100110" level="12">
+    <decoded_as>spoof-detect</decoded_as>
+    <srcip>192.168.213.130</srcip>
+    <field name="mail_domain" type="pcre2">(?i)^tnt-internal\.local$</field>
+    <description>SPOOFING: mail from internal domain $(mail_domain) originated at external host $(srcip)</description>
+    <mitre>
+      <id>T1566</id>
+    </mitre>
+    <group>spoofing,mail_spoof,</group>
+  </rule>
+
+</group>
+
+
+<!-- Executables dropped by a process running from a trusted install
+       location (Program Files / Windows) are benign installer/updater
+       activity - e.g. OfficeC2RClient, msiexec, TiWorker. A dropper
+       running from Temp/Downloads/AppData is NOT matched here and stays
+       at full severity, so genuine unknown threats still reach the AI. -->
+  <group name="sysmon,behavioural,">
+  <rule id="100304" level="2">
+    <if_sid>92213</if_sid>
+    <field name="win.eventdata.image" type="pcre2">(?i)^C:\\(Program Files( \(x86\))?|Windows)\\</field>
+    <description>Executable dropped by trusted install-location process - suppressed from AI triage</description>
+    <group>noise_suppression,</group>
+  </rule>
+</group>
+
+<group name="sysmon,behavioural,">
+  <rule id="100305" level="2">
+    <if_sid>92213</if_sid>
+    <description>Sysmon EID11 executable-drop default rule - downgraded; not used for AI triage in this project</description>
+    <group>noise_suppression,</group>
+  </rule>
+</group>

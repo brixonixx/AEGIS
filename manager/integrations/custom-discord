@@ -1,0 +1,140 @@
+#!/var/ossec/framework/python/bin/python3
+"""
+custom-discord - out-of-band alerting for the Agentic SOC
+=========================================================
+Posts a colour-coded Discord embed for level-12+ alerts, including the
+AI verdict when the alert originates from the Gemini SOAR layer.
+
+Out-of-band matters: if the endpoint is isolated or the analyst is away from
+the Wazuh dashboard, Discord still reaches them.
+"""
+
+import sys
+import json
+from datetime import datetime, timezone
+
+try:
+    import requests
+except ImportError:
+    sys.exit(0)
+
+DEBUG_LOG = "/var/ossec/logs/discord-integration.log"
+
+COLOUR_CRITICAL = 0xD7263D   # level 14+
+COLOUR_HIGH     = 0xF46036   # level 12-13
+COLOUR_INFO     = 0x2E86AB   # below 12
+
+AI_RULES = {"100050", "100060"}
+
+
+def log_debug(msg):
+    try:
+        with open(DEBUG_LOG, "a") as fh:
+            fh.write(f"{datetime.now(timezone.utc).isoformat()} {msg}\n")
+    except Exception:
+        pass
+
+
+def find_webhook(argv):
+    """Wazuh's argument order varies with which config keys are present."""
+    for arg in argv[1:]:
+        if str(arg).startswith("https://discord"):
+            return arg
+    return None
+
+
+def build_embed(alert):
+    rule = alert.get("rule") or {}
+    agent = alert.get("agent") or {}
+    data = alert.get("data") or {}
+    if not isinstance(data, dict):
+        data = {}
+
+    level = int(rule.get("level", 0) or 0)
+    rule_id = str(rule.get("id", ""))
+
+    if level >= 14:
+        colour, severity = COLOUR_CRITICAL, "CRITICAL"
+    elif level >= 12:
+        colour, severity = COLOUR_HIGH, "HIGH"
+    else:
+        colour, severity = COLOUR_INFO, "INFO"
+
+    fields = [
+        {"name": "Rule",     "value": f"`{rule_id}` (level {level})", "inline": True},
+        {"name": "Severity", "value": severity, "inline": True},
+        {"name": "Agent",    "value": f"{agent.get('name','?')} "
+                                      f"(`{agent.get('id','?')}`)", "inline": True},
+    ]
+
+    mitre = (rule.get("mitre") or {}).get("id")
+    if mitre:
+        fields.append({"name": "MITRE ATT&CK",
+                       "value": ", ".join(mitre) if isinstance(mitre, list) else str(mitre),
+                       "inline": True})
+
+    if data.get("srcip"):
+        fields.append({"name": "Source IP", "value": f"`{data['srcip']}`", "inline": True})
+
+    # AI verdict fields - present when this alert came from the SOAR layer
+    if rule_id in AI_RULES or data.get("ai_action"):
+        action = data.get("ai_action", "?")
+        emoji = {"ISOLATE_ENDPOINT": "\U0001F6D1",
+                 "KILL_PROCESS": "\u26A0\uFE0F"}.get(action, "\u2139\uFE0F")
+        fields.append({"name": "AI Action", "value": f"{emoji} **{action}**", "inline": True})
+        if data.get("confidence"):
+            fields.append({"name": "Confidence", "value": data["confidence"], "inline": True})
+        if data.get("process_id"):
+            fields.append({"name": "Target PID", "value": f"`{data['process_id']}`", "inline": True})
+        if data.get("analysis"):
+            fields.append({"name": "AI Analysis",
+                           "value": str(data["analysis"])[:1000], "inline": False})
+
+    if data.get("av_signature"):
+        fields.append({"name": "AV Signature",
+                       "value": f"`{data['av_signature']}`", "inline": True})
+
+    full_log = (alert.get("full_log") or "")[:900]
+    if full_log:
+        fields.append({"name": "Raw Log", "value": f"```{full_log}```", "inline": False})
+
+    return {
+        "title": f"{severity}: {rule.get('description','Wazuh alert')}"[:250],
+        "color": colour,
+        "fields": fields[:25],
+        "footer": {"text": f"Agentic SOC | Wazuh | {alert.get('location','')}"[:2000]},
+        "timestamp": datetime.now(timezone.utc).isoformat(),
+    }
+
+
+def main():
+    if len(sys.argv) < 2:
+        return
+
+    webhook = find_webhook(sys.argv)
+    if not webhook:
+        log_debug("no Discord webhook URL found in arguments")
+        return
+
+    try:
+        with open(sys.argv[1]) as fh:
+            alert = json.load(fh)
+    except Exception as exc:
+        log_debug(f"cannot read alert file: {exc}")
+        return
+
+    payload = {"username": "Wazuh Agentic SOC", "embeds": [build_embed(alert)]}
+
+    try:
+        resp = requests.post(webhook, json=payload, timeout=15)
+        if resp.status_code not in (200, 204):
+            log_debug(f"Discord returned {resp.status_code}: {resp.text[:300]}")
+        else:
+            log_debug(f"posted alert for rule "
+                      f"{(alert.get('rule') or {}).get('id')}")
+    except Exception as exc:
+        log_debug(f"Discord post failed: {exc}")
+
+
+if __name__ == "__main__":
+    main()

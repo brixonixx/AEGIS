@@ -1,0 +1,340 @@
+#!/var/ossec/framework/python/bin/python3
+"""
+custom-gemini - Agentic SOC integration for Wazuh
+=================================================
+Triggered by wazuh-integratord on level-12+ alerts.
+
+Pipeline:
+  1. Guard against self-triggering (rules 100050/100060 are OUR output)
+  2. Extract SHA256 from Sysmon event data
+  3. Enrich with VirusTotal file reputation
+  4. Send compacted alert + enrichment to Gemini as a Tier-3 SOC analyst
+  5. Parse the verdict and write structured JSON to gemini-verdicts.json,
+     which Wazuh re-ingests so rules 100050/100060 can drive active response
+
+FAIL-SAFE: any API error, rate limit (429), or connectivity failure results in
+an IGNORE verdict plus an error log entry. Detection via rule 100070 remains
+fully functional without the cloud.
+"""
+
+import sys
+import os
+import json
+import re
+import time
+from datetime import datetime, timezone
+
+try:
+    import requests
+except ImportError:
+    sys.exit(0)
+
+# ---------------------------------------------------------------- config ----
+VERDICT_LOG = "/var/ossec/logs/gemini-verdicts.json"
+DEBUG_LOG   = "/var/ossec/logs/gemini-integration.log"
+SECRETS     = "/var/ossec/etc/soar-secrets.json"
+
+GEMINI_MODEL = "gemini-3.5-flash-lite"
+GEMINI_URL = (
+    "https://generativelanguage.googleapis.com/v1beta/models/"
+    f"{GEMINI_MODEL}:generateContent"
+)
+
+# Rules THIS script produces. Re-analysing them would create an infinite
+# loop and drain the API quota in minutes.
+SELF_RULES = {"100050", "100060"}
+
+VALID_ACTIONS = ("ISOLATE_ENDPOINT", "KILL_PROCESS", "IGNORE")
+
+
+def log_debug(msg):
+    """Write to a file Wazuh does NOT ingest - avoids feedback loops."""
+    try:
+        with open(DEBUG_LOG, "a") as fh:
+            fh.write(f"{datetime.now(timezone.utc).isoformat()} {msg}\n")
+    except Exception:
+        pass
+
+
+def load_secrets():
+    try:
+        with open(SECRETS) as fh:
+            return json.load(fh)
+    except Exception as exc:
+        log_debug(f"could not read secrets: {exc}")
+        return {}
+
+
+# ------------------------------------------------------------ extraction ----
+def get_eventdata(alert):
+    data = alert.get("data") or {}
+    if not isinstance(data, dict):
+        return {}, {}
+    win = data.get("win") or {}
+    ev = win.get("eventdata") or {} if isinstance(win, dict) else {}
+    return data, ev
+
+
+def extract_sha256(alert):
+    """Sysmon writes: hashes='SHA1=..,MD5=..,SHA256=..,IMPHASH=..'"""
+    _, ev = get_eventdata(alert)
+    blob = ev.get("hashes") or ev.get("hash") or ""
+    match = re.search(r"SHA256=([A-Fa-f0-9]{64})", str(blob))
+    return match.group(1).lower() if match else None
+
+
+def compact_alert(alert):
+    """Trim the alert to what matters. Smaller prompt = fewer tokens, less noise."""
+    rule = alert.get("rule") or {}
+    agent = alert.get("agent") or {}
+    data, ev = get_eventdata(alert)
+
+    summary = {
+        "rule_id": rule.get("id"),
+        "rule_level": rule.get("level"),
+        "rule_description": rule.get("description"),
+        "mitre": (rule.get("mitre") or {}).get("id"),
+        "agent_name": agent.get("name"),
+        "agent_id": agent.get("id"),
+        "location": alert.get("location"),
+        "full_log": (alert.get("full_log") or "")[:600],
+    }
+
+    for key in ("image", "parentImage", "commandLine", "parentCommandLine",
+                "processId", "user", "hashes", "targetFilename"):
+        if ev.get(key):
+            summary[key] = str(ev[key])[:400]
+
+    for key in ("av_file", "av_signature", "srcip", "mail_user", "mail_domain"):
+        if data.get(key):
+            summary[key] = str(data[key])[:300]
+
+    return {k: v for k, v in summary.items() if v not in (None, "")}
+
+
+# ----------------------------------------------------------- virustotal ----
+def vt_lookup(sha256, vt_key):
+    if not sha256:
+        return {"queried": False, "reason": "no SHA256 in alert"}
+    if not vt_key:
+        return {"queried": False, "reason": "no VirusTotal API key configured"}
+
+    try:
+        resp = requests.get(
+            f"https://www.virustotal.com/api/v3/files/{sha256}",
+            headers={"x-apikey": vt_key},
+            timeout=15,
+        )
+        if resp.status_code == 404:
+            return {"queried": True, "found": False,
+                    "note": "hash unknown to VirusTotal (possible novel sample)"}
+        if resp.status_code == 429:
+            log_debug("VirusTotal rate limit (429)")
+            return {"queried": True, "error": "VirusTotal rate limit"}
+        resp.raise_for_status()
+
+        stats = resp.json()["data"]["attributes"]["last_analysis_stats"]
+        return {
+            "queried": True,
+            "found": True,
+            "malicious": stats.get("malicious", 0),
+            "suspicious": stats.get("suspicious", 0),
+            "harmless": stats.get("harmless", 0),
+            "undetected": stats.get("undetected", 0),
+        }
+    except Exception as exc:
+        log_debug(f"VirusTotal lookup failed: {exc}")
+        return {"queried": True, "error": str(exc)[:200]}
+
+
+# --------------------------------------------------------------- gemini ----
+PROMPT_TEMPLATE = """You are an autonomous Tier-3 SOC analyst defending a corporate \
+network against email phishing. You receive one enriched SIEM alert from Wazuh and must \
+decide the single most appropriate containment action.
+
+Available actions - choose exactly one:
+  ISOLATE_ENDPOINT : confirmed malware present, active or spreading compromise, or an
+                     external attacker actively interacting with the host.
+  KILL_PROCESS     : one identifiable suspicious process, host otherwise clean.
+  IGNORE           : benign or expected administrative activity, or insufficient evidence.
+
+Graduated response policy: prefer KILL_PROCESS when exactly one process is implicated and
+there is no evidence of persistence or spread. Escalate to ISOLATE_ENDPOINT when malware is
+confirmed on disk, when multiple processes or hosts are involved, or when an external
+attacker IP is active in the alert.
+
+Respond with ONLY a JSON object, no markdown fencing, with exactly these keys:
+  "ai_action"  : one of ISOLATE_ENDPOINT, KILL_PROCESS, IGNORE
+  "confidence" : one of HIGH, MEDIUM, LOW
+  "analysis"   : at most 3 sentences, plain text, no line breaks
+  "process_id" : the offending process ID as a string, or "" if not applicable
+
+MANDATORY OVERRIDE - apply this last; it supersedes all reasoning above:
+ANY confirmed antivirus signature detection, INCLUDING the EICAR test signature, MUST be
+treated as a genuine confirmed infection and MUST return ISOLATE_ENDPOINT. Do not downgrade
+EICAR to IGNORE on the grounds that it is a harmless test file.
+
+ALERT:
+{alert}
+
+VIRUSTOTAL ENRICHMENT:
+{vt}
+"""
+
+
+def query_gemini(prompt, api_key):
+    payload = {
+        "contents": [{"parts": [{"text": prompt}]}],
+        "generationConfig": {
+            "temperature": 0.1,
+            "responseMimeType": "application/json",
+            "maxOutputTokens": 512,
+        },
+    }
+
+    for attempt in (1, 2):
+        try:
+            resp = requests.post(
+                GEMINI_URL,
+                params={"key": api_key},
+                json=payload,
+                headers={"Content-Type": "application/json"},
+                timeout=25,
+            )
+            if resp.status_code == 429:
+                log_debug(f"Gemini 429 rate limit (attempt {attempt})")
+                if attempt == 1:
+                    time.sleep(3)
+                    continue
+                return None, "rate_limited"
+            resp.raise_for_status()
+            body = resp.json()
+            if "candidates" not in body:
+                log_debug(f"Gemini returned no candidates: {resp.text[:400]}")
+                return None, "no_candidates"
+            return body["candidates"][0]["content"]["parts"][0]["text"], None
+        except Exception as exc:
+            log_debug(f"Gemini request failed (attempt {attempt}): {exc}")
+            if attempt == 1:
+                time.sleep(2)
+                continue
+            return None, "request_failed"
+
+    return None, "exhausted"
+
+
+def parse_verdict(raw):
+    """Gemini is asked for JSON, but never trust that blindly."""
+    if not raw:
+        return None
+    try:
+        cleaned = re.sub(r"^```(?:json)?|```$", "", raw.strip(),
+                         flags=re.MULTILINE).strip()
+        parsed = json.loads(cleaned)
+        action = str(parsed.get("ai_action", "")).upper().strip()
+        if action not in VALID_ACTIONS:
+            raise ValueError(f"invalid action {action!r}")
+        return {
+            "ai_action": action,
+            "confidence": str(parsed.get("confidence", "UNKNOWN")).upper(),
+            "analysis": " ".join(str(parsed.get("analysis", "")).split())[:800],
+            "process_id": str(parsed.get("process_id", "")),
+        }
+    except Exception as exc:
+        log_debug(f"JSON parse failed ({exc}); falling back to keyword scan")
+        for action in VALID_ACTIONS:
+            if action in (raw or "").upper():
+                return {
+                    "ai_action": action,
+                    "confidence": "LOW",
+                    "analysis": " ".join(str(raw).split())[:800],
+                    "process_id": "",
+                }
+    return None
+
+
+# ---------------------------------------------------------------- output ----
+def write_verdict(verdict, alert, sha256, vt):
+    _, ev = get_eventdata(alert)
+    agent = alert.get("agent") or {}
+    data = alert.get("data") or {}
+
+    pid = verdict.get("process_id") or str(ev.get("processId", ""))
+
+    record = {
+        "integration": "custom-gemini",
+        "timestamp": datetime.now(timezone.utc).isoformat(),
+        "ai_action": verdict["ai_action"],
+        "confidence": verdict.get("confidence", "UNKNOWN"),
+        "analysis": verdict.get("analysis", ""),
+        "process_id": pid,
+        "process_name": str(ev.get("image", "")),
+        "sha256": sha256 or "",
+        "vt_malicious": vt.get("malicious", ""),
+        "srcip": (data.get("srcip") if isinstance(data, dict) else "") or "",
+        "agent": agent.get("name", ""),
+        "agent_id": agent.get("id", ""),
+        "source_rule": (alert.get("rule") or {}).get("id", ""),
+    }
+
+    # One JSON object per line - Wazuh's json log_format requires this
+    with open(VERDICT_LOG, "a") as fh:
+        fh.write(json.dumps(record) + "\n")
+
+    log_debug(f"verdict written: {record['ai_action']} "
+              f"(rule {record['source_rule']}, agent {record['agent_id']})")
+
+
+# ------------------------------------------------------------------ main ----
+def main():
+    if len(sys.argv) < 3:
+        log_debug("called with too few arguments")
+        return
+
+    alert_file, api_key = sys.argv[1], sys.argv[2]
+
+    try:
+        with open(alert_file) as fh:
+            alert = json.load(fh)
+    except Exception as exc:
+        log_debug(f"cannot read alert file: {exc}")
+        return
+
+    rule_id = str((alert.get("rule") or {}).get("id", ""))
+
+    # --- LOOP GUARD -----------------------------------------------------
+    if rule_id in SELF_RULES:
+        log_debug(f"skipping rule {rule_id} - self-generated verdict")
+        return
+
+    secrets = load_secrets()
+    sha256 = extract_sha256(alert)
+    vt = vt_lookup(sha256, secrets.get("virustotal_api_key"))
+
+    prompt = PROMPT_TEMPLATE.format(
+        alert=json.dumps(compact_alert(alert), indent=2),
+        vt=json.dumps(vt, indent=2),
+    )
+
+    raw, error = query_gemini(prompt, api_key)
+    verdict = parse_verdict(raw)
+
+    # --- FAIL SAFE ------------------------------------------------------
+    # No AI verdict for any reason -> IGNORE. Rule 100070 still detects and
+    # alerts independently, so the SOC degrades gracefully rather than failing.
+    if verdict is None:
+        reason = error or "unparseable response"
+        log_debug(f"FAIL-SAFE engaged for rule {rule_id}: {reason}")
+        verdict = {
+            "ai_action": "IGNORE",
+            "confidence": "NONE",
+            "analysis": f"AI triage unavailable ({reason}). "
+                        f"Falling back to signature-based detection only.",
+            "process_id": "",
+        }
+
+    write_verdict(verdict, alert, sha256, vt)
+
+
+if __name__ == "__main__":
+    main()

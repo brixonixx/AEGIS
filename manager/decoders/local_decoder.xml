@@ -1,0 +1,55 @@
+<!-- Local Decoders -->
+
+<!-- Modify it at your will. -->
+<!-- Copyright (C) 2015, Wazuh Inc. -->
+
+<!--
+  - Allowed static fields:
+  - location   - where the log came from (only on FTS)
+  - srcuser    - extracts the source username
+  - dstuser    - extracts the destination (target) username
+  - user       - an alias to dstuser (only one of the two can be used)
+  - srcip      - source ip
+  - dstip      - dst ip
+  - srcport    - source port
+  - dstport    - destination port
+  - protocol   - protocol
+  - id         - event id
+  - url        - url of the event
+  - action     - event action (deny, drop, accept, etc)
+  - status     - event status (success, failure, etc)
+  - extra_data - Any extra data
+-->
+
+
+<!-- Local decoders - Agentic SOC for Email Phishing Defence -->
+
+<!-- ===== ClamAV on Windows =====
+     Matches lines like:
+     C:\hMailServer\Data\attach\invoice.doc: Win.Test.EICAR_HDB-1 FOUND
+-->
+<decoder name="clamscan-windows">
+  <prematch>FOUND</prematch>
+</decoder>
+
+<decoder name="clamscan-windows-fields">
+  <parent>clamscan-windows</parent>
+  <regex type="pcre2">^(.+?):\s+(\S+)\s+FOUND</regex>
+  <order>av_file, av_signature</order>
+</decoder>
+
+
+<!-- ===== hMailServer sender spoofing =====
+     Matches hMailServer SMTPD log lines like:
+     "SMTPD" 1234 5 "2026-08-11 19:56:31.123" "192.168.213.130" "RECEIVED: MAIL FROM:<hr@tnt-internal.local>"
+     The parent decoder prematches on the literal text; the child extracts the
+     source IP, sender user and sender domain used by rule 100110. -->
+<decoder name="spoof-detect">
+  <prematch>RECEIVED: MAIL FROM</prematch>
+</decoder>
+
+<decoder name="spoof-detect-fields">
+  <parent>spoof-detect</parent>
+  <regex type="pcre2">^.*?"(\d+\.\d+\.\d+\.\d+)"\s+"RECEIVED: MAIL FROM:\x3C([^\x3E@]+)@([^\x3E]+)\x3E</regex>
+  <order>srcip, mail_user, mail_domain</order>
+</decoder>
