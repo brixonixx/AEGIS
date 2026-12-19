@@ -1,0 +1,5 @@
+soar-secrets.json
+*.log
+gemini-verdicts.json
+.env
+client.keys
